@@ -365,7 +365,7 @@ By default the app listens on `0.0.0.0:8000` and is accessible at `http://SERVER
 | DEBUG                                    | Debug mode for development (default: `False`)                                                                            |
 | WEBHOOK_ADDRESS                          | Webhook address to send notifications to. Webhook notifications will be sent if this value was set.                      |
 | WEBHOOK_SECRET                           | Webhook secret will be sent with each request as `x-webhook-secret` in the header (default: `None`)                      |
-| NUMBER_OF_RECURRENT_NOTIFICATIONS        | How many times to retry if an error detected in sending a notification (default: `3`)                                    |
+| NUMBER_OF_RECURRENT_NOTIFICATIONS        | Total delivery attempts including the first, clamped to 1–3 (default: `3`)                                    |
 | RECURRENT_NOTIFICATIONS_TIMEOUT          | Timeout between each retry if an error detected in sending a notification in seconds (default: `180`)                    |
 | NOTIFY_REACHED_USAGE_PERCENT             | At which percentage of usage to send the warning notification (default: `80`)                                            |
 | NOTIFY_DAYS_LEFT                         | When to send warning notifaction about expiration (default: `3`)                                                         |
@@ -440,6 +440,8 @@ The Marzban project introduces the [Marzban-node](https://github.com/gozargah/ma
 For more detailed information and installation instructions, please refer to the [Marzban-node official documentation](https://github.com/gozargah/marzban-node)
 
 # Webhook notifications
+
+Webhook requests use a 3-second connection timeout and a 10-second read timeout. Use the final receiver URL: redirects are not followed. Failed deliveries are dropped with a warning after the attempt limit; deferred notifications wait for the next scheduler run.
 
 You can set a webhook address and Marzban will send the notifications to that address.
 
