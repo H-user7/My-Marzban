@@ -112,7 +112,7 @@ WEBHOOK_SECRET = config("WEBHOOK_SECRET", default=None)
 
 # timeout between each retry of sending a notification in seconds
 RECURRENT_NOTIFICATIONS_TIMEOUT = config("RECURRENT_NOTIFICATIONS_TIMEOUT", default=180, cast=int)
-# how many times to try after ok response not recevied after sending a notifications
+# Total delivery attempts including the first; the sender clamps this to 1-3.
 NUMBER_OF_RECURRENT_NOTIFICATIONS = config("NUMBER_OF_RECURRENT_NOTIFICATIONS", default=3, cast=int)
 
 # sends a notification when the user uses this much of thier data
