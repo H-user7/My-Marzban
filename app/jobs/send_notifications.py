@@ -42,8 +42,9 @@ def send(data: List[Dict[Any, Any]]) -> bool:
 def send_req(w_address: str, data):
     try:
         logger.debug(f"Sending {len(data)} webhook updates to {w_address}")
-        r = session.post(w_address, json=data, headers=headers)
-        if r.ok:
+        r = session.post(w_address, json=data, headers=headers,
+                         timeout=(3, 10), allow_redirects=False)
+        if 200 <= r.status_code < 300:
             return True
         logger.error(r)
     except Exception as err:
@@ -56,9 +57,12 @@ def send_notifications():
         return
 
     notifications_to_send = list()
+    max_attempts = max(1, min(NUMBER_OF_RECURRENT_NOTIFICATIONS, 3))
     try:
-        while (notification := queue.popleft()):
-            if (notification.tries > NUMBER_OF_RECURRENT_NOTIFICATIONS):
+        # Only visit the entries present at the start; deferred/new entries wait for the next run.
+        for _ in range(len(queue)):
+            notification = queue.popleft()
+            if notification.tries >= max_attempts:
                 continue
             if notification.send_at > dt.utcnow().timestamp():
                 queue.append(notification)  # add it to the queue again for the next check
@@ -71,9 +75,10 @@ def send_notifications():
         return
     if not send([jsonable_encoder(notif) for notif in notifications_to_send]):
         for notification in notifications_to_send:
-            if (notification.tries + 1) > NUMBER_OF_RECURRENT_NOTIFICATIONS:
-                continue
             notification.tries += 1
+            if notification.tries >= max_attempts:
+                logger.warning("Dropping webhook notification after %s failed delivery attempts", notification.tries)
+                continue
             notification.send_at = (  # schedule notification for n seconds later
                 dt.utcnow() + td(seconds=RECURRENT_NOTIFICATIONS_TIMEOUT)).timestamp()
             queue.append(notification)
@@ -94,5 +99,5 @@ if WEBHOOK_ADDRESS:
     logger.info("Send webhook job started")
     scheduler.add_job(send_notifications, "interval",
                       seconds=JOB_SEND_NOTIFICATIONS_INTERVAL,
-                      replace_existing=True)
+                      replace_existing=True, max_instances=1)
     scheduler.add_job(delete_expired_reminders, "interval", hours=2, start_date=dt.utcnow() + td(minutes=1))
