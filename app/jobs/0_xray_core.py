@@ -1,11 +1,26 @@
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 from app import app, logger, scheduler, xray
 from app.db import GetDB, crud
 from app.models.node import NodeStatus
+from app.xray.node import NodeAPIError
 from config import JOB_CORE_HEALTH_CHECK_INTERVAL
 from xray_api import exc as xray_exc
+
+
+def _node_action(node):
+    """'restart', 'connect' or None. Several HTTP calls with timeouts, so nodes are checked in parallel."""
+    try:
+        if not node.connected:
+            return 'connect'
+        assert node.started
+        node.api.get_sys_stats(timeout=2)
+        return None
+    except (ConnectionError, xray_exc.XrayError, AssertionError, NodeAPIError):
+        # restart_node falls back to connect_node when the node has dropped meanwhile
+        return 'restart'
 
 
 def core_health_check():
@@ -13,24 +28,20 @@ def core_health_check():
 
     # main core
     if not xray.core.started:
-        if not config:
-            config = xray.config.include_db_users()
+        config = xray.config.include_db_users()
         xray.core.restart(config)
 
     # nodes' core
-    for node_id, node in list(xray.nodes.items()):
-        if node.connected:
-            try:
-                assert node.started
-                node.api.get_sys_stats(timeout=2)
-            except (ConnectionError, xray_exc.XrayError, AssertionError):
-                if not config:
-                    config = xray.config.include_db_users()
-                xray.operations.restart_node(node_id, config)
+    nodes = list(xray.nodes.items())
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        actions = list(executor.map(lambda item: (item[0], _node_action(item[1])), nodes))
 
-        if not node.connected:
-            if not config:
-                config = xray.config.include_db_users()
+    for node_id, action in actions:
+        if action and not config:
+            config = xray.config.include_db_users()  # built once, only if some node needs it
+        if action == 'restart':
+            xray.operations.restart_node(node_id, config)
+        elif action == 'connect':
             xray.operations.connect_node(node_id, config)
 
 

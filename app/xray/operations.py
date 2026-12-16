@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,6 @@ def get_tls():
         }
 
 
-@threaded_function
 def _add_user_to_inbound(api: XRayAPI, inbound_tag: str, account: Account):
     try:
         api.add_inbound_user(tag=inbound_tag, user=account, timeout=30)
@@ -36,7 +36,6 @@ def _add_user_to_inbound(api: XRayAPI, inbound_tag: str, account: Account):
         pass
 
 
-@threaded_function
 def _remove_user_from_inbound(api: XRayAPI, inbound_tag: str, email: str):
     try:
         api.remove_inbound_user(tag=inbound_tag, email=email, timeout=30)
@@ -44,7 +43,6 @@ def _remove_user_from_inbound(api: XRayAPI, inbound_tag: str, email: str):
         pass
 
 
-@threaded_function
 def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account):
     try:
         api.remove_inbound_user(tag=inbound_tag, email=account.email, timeout=30)
@@ -54,6 +52,37 @@ def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account):
         api.add_inbound_user(tag=inbound_tag, user=account, timeout=30)
     except (xray.exc.EmailExistsError, xray.exc.ConnectionError):
         pass
+
+
+# A few workers per core: a burst of user changes can't flood one node with checks (which then time out and
+# skip the change), the thread count stays bounded, and a dead node only backs up its own queue.
+_core_executors = {}
+
+
+def _submit(key, fn, *args):
+    _core_executors.setdefault(key, ThreadPoolExecutor(max_workers=4)).submit(fn, *args)
+
+
+def _on_main_core(op, *args):
+    try:
+        op(xray.api, *args)
+    except Exception as e:
+        logger.warning(f"Skipped {op.__name__} on main core: {e}")
+
+
+def _on_node(node, op, *args):
+    # the connected/started checks are HTTP calls to the node, so they run here, not in the caller
+    try:
+        if node.connected and node.started:
+            op(node.api, *args)
+    except Exception as e:
+        logger.warning(f"Skipped {op.__name__} on node {node.address}: {e}")
+
+
+def _on_all_cores(op, *args):
+    _submit(None, _on_main_core, op, *args)
+    for node in list(xray.nodes.values()):
+        _submit(node.address, _on_node, node, op, *args)
 
 
 def add_user(dbuser: "DBUser"):
@@ -84,20 +113,14 @@ def add_user(dbuser: "DBUser"):
             ):
                 account.flow = XTLSFlows.NONE
 
-            _add_user_to_inbound(xray.api, inbound_tag, account)  # main core
-            for node in list(xray.nodes.values()):
-                if node.connected and node.started:
-                    _add_user_to_inbound(node.api, inbound_tag, account)
+            _on_all_cores(_add_user_to_inbound, inbound_tag, account)
 
 
 def remove_user(dbuser: "DBUser"):
     email = f"{dbuser.id}.{dbuser.username}"
 
     for inbound_tag in xray.config.inbounds_by_tag:
-        _remove_user_from_inbound(xray.api, inbound_tag, email)
-        for node in list(xray.nodes.values()):
-            if node.connected and node.started:
-                _remove_user_from_inbound(node.api, inbound_tag, email)
+        _on_all_cores(_remove_user_from_inbound, inbound_tag, email)
 
 
 def update_user(dbuser: "DBUser"):
@@ -130,19 +153,13 @@ def update_user(dbuser: "DBUser"):
             ):
                 account.flow = XTLSFlows.NONE
 
-            _alter_inbound_user(xray.api, inbound_tag, account)  # main core
-            for node in list(xray.nodes.values()):
-                if node.connected and node.started:
-                    _alter_inbound_user(node.api, inbound_tag, account)
+            _on_all_cores(_alter_inbound_user, inbound_tag, account)
 
     for inbound_tag in xray.config.inbounds_by_tag:
         if inbound_tag in active_inbounds:
             continue
         # remove disabled inbounds
-        _remove_user_from_inbound(xray.api, inbound_tag, email)
-        for node in list(xray.nodes.values()):
-            if node.connected and node.started:
-                _remove_user_from_inbound(node.api, inbound_tag, email)
+        _on_all_cores(_remove_user_from_inbound, inbound_tag, email)
 
 
 def remove_node(node_id: int):

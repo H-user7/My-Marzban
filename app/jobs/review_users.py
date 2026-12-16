@@ -1,11 +1,12 @@
 from datetime import datetime
-from typing import TYPE_CHECKING
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app import logger, scheduler, xray
-from app.db import (GetDB, get_notification_reminder, get_users,
+from app.db import (GetDB, User, get_notification_reminder, get_users,
                     start_user_expire, update_user_status, reset_user_by_next)
+from app.db.crud import get_user_queryset
 from app.models.user import ReminderType, UserResponse, UserStatus
 from app.utils import report
 from app.utils.helpers import (calculate_expiration_days,
@@ -13,11 +14,7 @@ from app.utils.helpers import (calculate_expiration_days,
 from config import (JOB_REVIEW_USERS_INTERVAL, NOTIFY_DAYS_LEFT,
                     NOTIFY_REACHED_USAGE_PERCENT, WEBHOOK_ADDRESS)
 
-if TYPE_CHECKING:
-    from app.db.models import User
-
-
-def add_notification_reminders(db: Session, user: "User", now: datetime = datetime.utcnow()) -> None:
+def add_notification_reminders(db: Session, user: User, now: datetime = datetime.utcnow()) -> None:
     if user.data_limit:
         usage_percent = calculate_usage_percent(user.used_traffic, user.data_limit)
 
@@ -43,7 +40,7 @@ def add_notification_reminders(db: Session, user: "User", now: datetime = dateti
                 break
 
 
-def reset_user_by_next_report(db: Session, user: "User"):
+def reset_user_by_next_report(db: Session, user: User):
     user = reset_user_by_next(db, user)
 
     xray.operations.update_user(user)
@@ -51,11 +48,28 @@ def reset_user_by_next_report(db: Session, user: "User"):
     report.user_data_reset_by_next(user=UserResponse.model_validate(user), user_admin=user.admin)
 
 
+def get_active_users_to_review(db: Session, now_ts: float) -> list[User]:
+    """Only the active users review() can act on, so the scan stays in SQL instead of loading every user."""
+    conditions = [
+        and_(User.data_limit > 0, User.used_traffic >= User.data_limit),
+        and_(User.expire > 0, User.expire <= now_ts),
+    ]
+    if WEBHOOK_ADDRESS:
+        if NOTIFY_REACHED_USAGE_PERCENT:
+            conditions.append(and_(User.data_limit > 0,
+                                   User.used_traffic * 100 >= User.data_limit * min(NOTIFY_REACHED_USAGE_PERCENT)))
+        if NOTIFY_DAYS_LEFT:
+            # 2 spare days: calculate_expiration_days mixes local and UTC time; add_notification_reminders does the exact check
+            conditions.append(and_(User.expire > 0,
+                                   User.expire <= now_ts + (max(NOTIFY_DAYS_LEFT) + 2) * 86400))
+    return get_user_queryset(db).filter(User.status == UserStatus.active, or_(*conditions)).all()
+
+
 def review():
     now = datetime.utcnow()
     now_ts = now.timestamp()
     with GetDB() as db:
-        for user in get_users(db, status=UserStatus.active):
+        for user in get_active_users_to_review(db, now_ts):
 
             limited = user.data_limit and user.used_traffic >= user.data_limit
             expired = user.expire and user.expire <= now_ts
