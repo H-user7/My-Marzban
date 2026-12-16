@@ -149,8 +149,12 @@ def record_user_usages():
     if not users_usage:
         return
 
+    # only users with traffic this run, not the whole table; chunks stay under SQLite's bound-parameter limit
+    uids = [int(u["uid"]) for u in users_usage]
+    user_admin_map = {}
     with GetDB() as db:
-        user_admin_map = dict(db.query(User.id, User.admin_id).all())
+        for i in range(0, len(uids), 10000):
+            user_admin_map.update(db.query(User.id, User.admin_id).filter(User.id.in_(uids[i:i + 10000])).all())
 
     admin_usage = defaultdict(int)
     for user_usage in users_usage:
