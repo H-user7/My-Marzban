@@ -96,8 +96,7 @@ class NodeFanoutTests(unittest.TestCase):
         ops["remove_user"](SimpleNamespace(id=7, username="alice"))
         self.assertLess(time.monotonic() - start, SLOW / 2, "caller waited on a node check")
 
-        for t in self.threads:
-            t.join(5)
+        self.drain(ops)
         calls = lambda api: sorted(c.kwargs["tag"] for c in api.remove_inbound_user.call_args_list)
         self.assertEqual(calls(self.xray.api), ["vless", "vmess"])
         self.assertEqual(calls(self.nodes[1].api), ["vless", "vmess"])
@@ -105,6 +104,34 @@ class NodeFanoutTests(unittest.TestCase):
         for n in (3, 4, 5):
             self.nodes[n].api.remove_inbound_user.assert_not_called()
         self.assertEqual(self.logger.warning.call_count, 2)  # broken node, once per inbound
+
+    def drain(self, ops):
+        for executor in ops["_core_executors"].values():
+            executor.shutdown(wait=True)
+
+    def test_burst_of_changes_is_capped_per_node(self):
+        busy = {"now": 0, "max": 0}
+        lock = __import__("threading").Lock()
+
+        class CountingNode(FakeNode):
+            @property
+            def connected(self):
+                with lock:
+                    busy["now"] += 1
+                    busy["max"] = max(busy["max"], busy["now"])
+                time.sleep(0.02)
+                with lock:
+                    busy["now"] -= 1
+                return True
+
+        self.xray.nodes = {1: CountingNode("busy")}
+        ops = self.load("app/xray/operations.py")
+        for i in range(50):
+            ops["remove_user"](SimpleNamespace(id=i, username=f"u{i}"))
+        self.drain(ops)
+
+        self.assertEqual(self.xray.nodes[1].api.remove_inbound_user.call_count, 100)  # 50 users x 2 inbounds
+        self.assertLessEqual(busy["max"], 4)
 
     def test_health_check_runs_nodes_in_parallel_and_builds_config_once(self):
         for node in self.nodes.values():

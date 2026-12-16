@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -53,12 +54,22 @@ def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account):
         pass
 
 
-@threaded_function
+# A few workers per core: a burst of user changes can't flood one node with checks (which then time out and
+# skip the change), the thread count stays bounded, and a dead node only backs up its own queue.
+_core_executors = {}
+
+
+def _submit(key, fn, *args):
+    _core_executors.setdefault(key, ThreadPoolExecutor(max_workers=4)).submit(fn, *args)
+
+
 def _on_main_core(op, *args):
-    op(xray.api, *args)
+    try:
+        op(xray.api, *args)
+    except Exception as e:
+        logger.warning(f"Skipped {op.__name__} on main core: {e}")
 
 
-@threaded_function
 def _on_node(node, op, *args):
     # the connected/started checks are HTTP calls to the node, so they run here, not in the caller
     try:
@@ -69,9 +80,9 @@ def _on_node(node, op, *args):
 
 
 def _on_all_cores(op, *args):
-    _on_main_core(op, *args)
+    _submit(None, _on_main_core, op, *args)
     for node in list(xray.nodes.values()):
-        _on_node(node, op, *args)
+        _submit(node.address, _on_node, node, op, *args)
 
 
 def add_user(dbuser: "DBUser"):
